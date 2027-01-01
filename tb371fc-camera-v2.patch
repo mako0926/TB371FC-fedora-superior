@@ -1,0 +1,539 @@
+diff -ru pristine/libcamera-v0.7.2/src/ipa/simple/soft_simple.cpp libcamera-v0.7.2/src/ipa/simple/soft_simple.cpp
+--- pristine/libcamera-v0.7.2/src/ipa/simple/soft_simple.cpp	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/ipa/simple/soft_simple.cpp	2027-01-01 22:47:05.183322662 +0900
+@@ -228,10 +228,9 @@
+ 		context_.configuration.agc.againMin = camHelper_->gain(againMin);
+ 		context_.configuration.agc.againMax = camHelper_->gain(againMax);
+ 		context_.configuration.agc.again10 = std::max(context_.configuration.agc.againMin, 1.0);
+-		context_.configuration.agc.againMinStep =
+-			(context_.configuration.agc.againMax -
+-			 context_.configuration.agc.againMin) /
+-			100.0;
++		context_.configuration.agc.againMinStep = std::min(
++			std::abs(camHelper_->gain(againMin + 1) - camHelper_->gain(againMin)),
++			std::abs(camHelper_->gain(againMax) - camHelper_->gain(againMax - 1)));
+ 		if (camHelper_->blackLevel().has_value()) {
+ 			/*
+ 			 * The black level from camHelper_ is a 16 bit value, software ISP
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/pipeline/simple/simple.cpp libcamera-v0.7.2/src/libcamera/pipeline/simple/simple.cpp
+--- pristine/libcamera-v0.7.2/src/libcamera/pipeline/simple/simple.cpp	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/pipeline/simple/simple.cpp	2027-01-01 23:16:45.798545833 +0900
+@@ -30,6 +30,7 @@
+ #include <libcamera/control_ids.h>
+ #include <libcamera/geometry.h>
+ #include <libcamera/pixel_format.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
+@@ -387,6 +388,7 @@
+ 	}
+ 
+ 	bool needConversion() const { return needConversion_; }
++	Orientation transposeOrientation() const { return transposeOrientation_; }
+ 	const Transform &combinedTransform() const { return combinedTransform_; }
+ 
+ private:
+@@ -404,6 +406,7 @@
+ 	const SimpleCameraData::Configuration *pipeConfig_;
+ 	bool needConversion_;
+ 	Transform combinedTransform_;
++	Orientation transposeOrientation_ = Orientation::Rotate0;
+ };
+ 
+ class SimplePipelineHandler : public PipelineHandler
+@@ -1142,10 +1145,37 @@
+ 		return Invalid;
+ 
+ 	Orientation requestedOrientation = orientation;
++	bool alreadyTransposing = transposeOrientation_ != Orientation::Rotate0;
+ 	combinedTransform_ = sensor->computeTransform(&orientation);
+-	if (orientation != requestedOrientation)
++	if (orientation != requestedOrientation && !alreadyTransposing)
+ 		status = Adjusted;
+ 
++	/*
++	 * TB371FC: consumers (Chromium/Firefox/Snapshot) ignore rotation
++	 * metadata. If residual orientation is 90/270 and conversion via
++	 * the software ISP will happen, transpose buffers there and
++	 * report Rotate0 so no double rotation occurs.
++	 */
++	transposeOrientation_ = Orientation::Rotate0;
++	if ((orientation == Orientation::Rotate90 ||
++	     orientation == Orientation::Rotate270) &&
++	    requestedOrientation == Orientation::Rotate0) {
++		transposeOrientation_ = orientation;
++		orientation = Orientation::Rotate0;
++	}
++
++	if (transposeOrientation_ != Orientation::Rotate0) {
++		/* Upright content is portrait: swap requested dimensions so
++		 * consumers negotiate a portrait stream instead of rotated
++		 * content cropped into a landscape frame. */
++		for (StreamConfiguration &cfg : config_) {
++			if (!isRaw(cfg) && cfg.size.width > cfg.size.height) {
++				cfg.size = Size(cfg.size.height, cfg.size.width);
++				status = Adjusted;
++			}
++		}
++	}
++
+ 	/* Cap the number of entries to the available streams. */
+ 	if (config_.size() > data_->streams_.size()) {
+ 		config_.resize(data_->streams_.size());
+@@ -1224,8 +1254,14 @@
+ 		const Size &captureSize = pipeConfig->captureSize;
+ 		const Size &maxOutputSize = pipeConfig->outputSizes.max;
+ 
+-		if (maxOutputSize.width >= maxProcessedStreamSize.width &&
+-		    maxOutputSize.height >= maxProcessedStreamSize.height &&
++		Size needProcessed = transposeOrientation_ == Orientation::Rotate0
++			? maxProcessedStreamSize
++			: Size(maxProcessedStreamSize.height,
++			       maxProcessedStreamSize.width);
++		if (maxOutputSize.width >= needProcessed.width &&
++		    maxOutputSize.height >= needProcessed.height &&
++		    captureSize.width >= needProcessed.width &&
++		    captureSize.height >= needProcessed.height &&
+ 		    captureSize.width >= maxRawStreamSize.width &&
+ 		    captureSize.height >= maxRawStreamSize.height) {
+ 			if (!pipeConfig_ || captureSize < pipeConfig_->captureSize)
+@@ -1261,7 +1297,8 @@
+ 	 * require any conversion, similar to raw capture use cases). This is
+ 	 * left as a future improvement.
+ 	 */
+-	needConversion_ = config_.size() > 1 + rawCount;
++	needConversion_ = config_.size() > 1 + rawCount ||
++			  transposeOrientation_ != Orientation::Rotate0;
+ 
+ 	for (unsigned int i = 0; i < config_.size(); ++i) {
+ 		StreamConfiguration &cfg = config_[i];
+@@ -1334,14 +1371,19 @@
+ 			}
+ 		}
+ 
+-		if (!raw && !pipeConfig_->outputSizes.contains(cfg.size)) {
++		if (!raw && transposeOrientation_ != Orientation::Rotate0) {
++			/* Debayer window is swapped; it must fit capture size. */
++			Size fitted(std::min(cfg.size.width, pipeConfig_->captureSize.height),
++				    std::min(cfg.size.height, pipeConfig_->captureSize.width));
++			if (fitted != cfg.size) {
++				LOG(SimplePipeline, Debug)
++					<< "Adjusting size from " << cfg.size
++					<< " to " << fitted << " for transpose";
++				cfg.size = fitted;
++				status = Adjusted;
++			}
++		} else if (!raw && !pipeConfig_->outputSizes.contains(cfg.size)) {
+ 			Size adjustedSize = pipeConfig_->captureSize;
+-			/*
+-			 * The converter (when present) may not be able to output
+-			 * a size identical to its input size. The capture size is thus
+-			 * not guaranteed to be a valid output size. In such cases, use
+-			 * the smaller valid output size closest to the requested.
+-			 */
+ 			if (!pipeConfig_->outputSizes.contains(adjustedSize))
+ 				adjustedSize = adjustSize(cfg.size, pipeConfig_->outputSizes);
+ 			LOG(SimplePipeline, Debug)
+@@ -1434,10 +1476,21 @@
+ 	std::map<PixelFormat, std::vector<SizeRange>> processedFormats;
+ 	std::map<PixelFormat, std::vector<SizeRange>> rawFormats;
+ 
+-	for (const SimpleCameraData::Configuration &cfg : data->configs_) {
+-		rawFormats[cfg.captureFormat].push_back(cfg.captureSize);
+-		for (PixelFormat format : cfg.outputFormats)
+-			processedFormats[format].push_back(cfg.outputSizes);
++	{
++		auto rotation = camera->properties().get(properties::Rotation);
++		bool transpose = rotation && (*rotation == 90 || *rotation == 270);
++		for (const SimpleCameraData::Configuration &cfg : data->configs_) {
++			rawFormats[cfg.captureFormat].push_back(cfg.captureSize);
++			for (PixelFormat format : cfg.outputFormats) {
++				SizeRange range = cfg.outputSizes;
++				if (transpose) {
++					range = SizeRange(Size(range.min.height, range.min.width),
++							  Size(range.max.height, range.max.width),
++							  range.vStep, range.hStep);
++				}
++				processedFormats[format].push_back(range);
++			}
++		}
+ 	}
+ 
+ 	if (processedRequested && processedFormats.empty()) {
+@@ -1605,7 +1658,8 @@
+ 	} else {
+ 		ipa::soft::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
+-		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
++		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo,
++				      config->transposeOrientation());
+ 	}
+ }
+ 
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/sensor/camera_sensor_legacy.cpp libcamera-v0.7.2/src/libcamera/sensor/camera_sensor_legacy.cpp
+--- pristine/libcamera-v0.7.2/src/libcamera/sensor/camera_sensor_legacy.cpp	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/sensor/camera_sensor_legacy.cpp	2027-01-01 23:24:21.597003891 +0900
+@@ -604,7 +604,7 @@
+ 		 * rotation for later use in computeTransform().
+ 		 */
+ 		bool success;
+-		mountingOrientation_ = orientationFromRotation(propertyValue, &success);
++		mountingOrientation_ = Orientation::Rotate0; /* TB371FC: raw frames already upright landscape; DT rotation metadata makes apps rotate sideways */ (void)propertyValue; success = true;
+ 		if (!success) {
+ 			LOG(CameraSensor, Warning)
+ 				<< "Invalid rotation of " << propertyValue
+@@ -612,7 +612,7 @@
+ 			mountingOrientation_ = Orientation::Rotate0;
+ 		}
+ 
+-		properties_.set(properties::Rotation, propertyValue);
++		properties_.set(properties::Rotation, 0); /* TB371FC */
+ 	} else {
+ 		LOG(CameraSensor, Warning)
+ 			<< "Rotation control not available, default to 0 degrees";
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/sensor/camera_sensor_raw.cpp libcamera-v0.7.2/src/libcamera/sensor/camera_sensor_raw.cpp
+--- pristine/libcamera-v0.7.2/src/libcamera/sensor/camera_sensor_raw.cpp	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/sensor/camera_sensor_raw.cpp	2027-01-01 23:24:21.598225984 +0900
+@@ -611,7 +611,7 @@
+ 		 * rotation for later use in computeTransform().
+ 		 */
+ 		bool success;
+-		mountingOrientation_ = orientationFromRotation(propertyValue, &success);
++		mountingOrientation_ = Orientation::Rotate0; /* TB371FC: raw frames already upright landscape; DT rotation metadata makes apps rotate sideways */ (void)propertyValue; success = true;
+ 		if (!success) {
+ 			LOG(CameraSensor, Warning)
+ 				<< "Invalid rotation of " << propertyValue
+@@ -619,7 +619,7 @@
+ 			mountingOrientation_ = Orientation::Rotate0;
+ 		}
+ 
+-		properties_.set(properties::Rotation, propertyValue);
++		properties_.set(properties::Rotation, 0); /* TB371FC */
+ 	} else {
+ 		LOG(CameraSensor, Warning)
+ 			<< "Rotation control not available, default to 0 degrees";
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer.h libcamera-v0.7.2/src/libcamera/software_isp/debayer.h
+--- pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer.h	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/software_isp/debayer.h	2027-01-01 22:46:59.973461479 +0900
+@@ -18,6 +18,7 @@
+ #include <libcamera/base/signal.h>
+ 
+ #include <libcamera/geometry.h>
++#include <libcamera/orientation.h>
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/bayer_format.h"
+@@ -40,7 +41,8 @@
+ 
+ 	virtual int configure(const StreamConfiguration &inputCfg,
+ 			      const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+-			      bool ccmEnabled) = 0;
++			      bool ccmEnabled,
++			      Orientation transposeOrientation = Orientation::Rotate0) = 0;
+ 
+ 	virtual std::vector<PixelFormat> formats(PixelFormat inputFormat) = 0;
+ 
+@@ -77,6 +79,7 @@
+ 	DebayerInputConfig inputConfig_;
+ 	DebayerOutputConfig outputConfig_;
+ 	Size outputSize_;
++	Orientation transposeOrientation_ = Orientation::Rotate0;
+ 	PixelFormat inputPixelFormat_;
+ 	PixelFormat outputPixelFormat_;
+ 	bool swapRedBlueGains_;
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer_cpu.cpp libcamera-v0.7.2/src/libcamera/software_isp/debayer_cpu.cpp
+--- pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer_cpu.cpp	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/software_isp/debayer_cpu.cpp	2027-01-01 22:50:38.353235380 +0900
+@@ -641,7 +641,8 @@
+ 
+ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+-			  bool ccmEnabled)
++			  bool ccmEnabled,
++			  Orientation transposeOrientation)
+ {
+ 	if (getInputConfig(inputCfg.pixelFormat, inputConfig_) != 0)
+ 		return -EINVAL;
+@@ -668,11 +669,18 @@
+ 	}
+ 
+ 	const StreamConfiguration &outputCfg = outputCfgs[0];
++	transposeOrientation_ = transposeOrientation;
++	bool transpose = transposeOrientation == Orientation::Rotate90 ||
++			 transposeOrientation == Orientation::Rotate270;
++	transposeOutputSize_ = outputCfg.size;
++	Size debayerSize = transpose ? Size(outputCfg.size.height, outputCfg.size.width)
++				     : outputCfg.size;
+ 	SizeRange outSizeRange = sizes(inputCfg.pixelFormat, inputCfg.size);
++	getOutputConfig(outputCfg.pixelFormat, outputConfig_);
+ 	std::tie(outputConfig_.stride, outputConfig_.frameSize) =
+ 		strideAndFrameSize(outputCfg.pixelFormat, outputCfg.size);
+ 
+-	if (!outSizeRange.contains(outputCfg.size) || outputConfig_.stride != outputCfg.stride) {
++	if (!outSizeRange.contains(debayerSize) || outputConfig_.stride != outputCfg.stride) {
+ 		LOG(Debayer, Error)
+ 			<< "Invalid output size/stride: "
+ 			<< "\n  " << outputCfg.size << " (" << outSizeRange << ")"
+@@ -696,12 +704,20 @@
+ 	 */
+ 	params_.gamma = 1.0;
+ 
+-	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
++	window_.x = ((inputCfg.size.width - debayerSize.width) / 2) &
+ 		    ~(inputConfig_.patternSize.width - 1);
+-	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
++	window_.y = ((inputCfg.size.height - debayerSize.height) / 2) &
+ 		    ~(inputConfig_.patternSize.height - 1);
+-	window_.width = outputCfg.size.width;
+-	window_.height = outputCfg.size.height;
++	window_.width = debayerSize.width;
++	window_.height = debayerSize.height;
++	if (transpose) {
++		transposeStride_ = std::get<0>(strideAndFrameSize(outputCfg.pixelFormat, debayerSize));
++		debayerStride_ = transposeStride_;
++		transposeBuffer_.assign(transposeStride_ * debayerSize.height, 0);
++	} else {
++		debayerStride_ = outputConfig_.stride;
++		transposeBuffer_.clear();
++	}
+ 
+ 	/*
+ 	 * Set the stats window to the whole processed window. Its coordinates are
+@@ -845,7 +861,7 @@
+ 	src += (window.y + yStart_) * debayer_->inputConfig_.stride +
+ 	       window.x * debayer_->inputConfig_.bpp / 8;
+ 	/* Adjust dst for yStart_ */
+-	dst += yStart_ * debayer_->outputConfig_.stride;
++	dst += yStart_ * debayer_->debayerStride_;
+ 
+ 	if (debayer_->inputConfig_.patternSize.height == 2)
+ 		process2(frame, src, dst);
+@@ -860,7 +876,7 @@
+ 
+ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+-	unsigned int outputStride = debayer_->outputConfig_.stride;
++	unsigned int outputStride = debayer_->debayerStride_;
+ 	unsigned int inputStride = debayer_->inputConfig_.stride;
+ 	Rectangle &window = debayer_->window_;
+ 	unsigned int yEnd = yEnd_;
+@@ -926,7 +942,7 @@
+ 
+ void DebayerCpuThread::process4(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+-	unsigned int outputStride = debayer_->outputConfig_.stride;
++	unsigned int outputStride = debayer_->debayerStride_;
+ 	unsigned int inputStride = debayer_->inputConfig_.stride;
+ 
+ 	/*
+@@ -1095,10 +1111,14 @@
+ 	workPending_ = (1 << threads_.size()) - 1;
+ 	workPendingMutex_.unlock();
+ 
++	bool transpose = transposeOrientation_ == Orientation::Rotate90 ||
++			 transposeOrientation_ == Orientation::Rotate270;
++	uint8_t *dstData = transpose ? transposeBuffer_.data()
++				     : out.planes()[0].data();
+ 	for (auto &thread : threads_)
+ 		thread->invokeMethod(&DebayerCpuThread::process,
+ 				     ConnectionTypeQueued, frame,
+-				     in.planes()[0].data(), out.planes()[0].data());
++				     in.planes()[0].data(), dstData);
+ 
+ 	{
+ 		MutexLocker locker(workPendingMutex_);
+@@ -1107,6 +1127,32 @@
+ 		});
+ 	}
+ 
++	if (transpose) {
++		/* Temp is window_.width x window_.height (portrait);
++		 * output is transposeOutputSize_ (landscape). Rotate to
++		 * upright: mounting Rotate90 -> rotate temp CCW,
++		 * mounting Rotate270 -> rotate temp CW. */
++		unsigned int bpp = outputConfig_.bpp / 8;
++		unsigned int tw = window_.width, th = window_.height;
++		uint8_t *dst = out.planes()[0].data();
++		for (unsigned int y = 0; y < th; y++) {
++			for (unsigned int x = 0; x < tw; x++) {
++				const uint8_t *srcPx = transposeBuffer_.data() +
++					y * transposeStride_ + x * bpp;
++				unsigned int dx, dy;
++				if (transposeOrientation_ == Orientation::Rotate90) {
++					dx = y;
++					dy = tw - 1 - x;
++				} else {
++					dx = th - 1 - y;
++					dy = x;
++				}
++				memcpy(dst + dy * outputConfig_.stride + dx * bpp,
++				       srcPx, bpp);
++			}
++		}
++	}
++
+ 	metadata.planes()[0].bytesused = out.planes()[0].size();
+ 
+ 	dmaSyncers.clear();
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer_cpu.h libcamera-v0.7.2/src/libcamera/software_isp/debayer_cpu.h
+--- pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer_cpu.h	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/software_isp/debayer_cpu.h	2027-01-01 22:46:59.973911484 +0900
+@@ -37,7 +37,8 @@
+ 
+ 	int configure(const StreamConfiguration &inputCfg,
+ 		      const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+-		      bool ccmEnabled) override;
++		      bool ccmEnabled,
++		      Orientation transposeOrientation = Orientation::Rotate0) override;
+ 	Size patternSize(PixelFormat inputFormat) override;
+ 	std::vector<PixelFormat> formats(PixelFormat input) override;
+ 	std::tuple<unsigned int, unsigned int>
+@@ -154,6 +155,10 @@
+ 	debayerFn debayer2_;
+ 	debayerFn debayer3_;
+ 	Rectangle window_;
++	Size transposeOutputSize_;
++	unsigned int debayerStride_ = 0;
++	unsigned int transposeStride_ = 0;
++	std::vector<uint8_t> transposeBuffer_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
+ 
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer_egl.cpp libcamera-v0.7.2/src/libcamera/software_isp/debayer_egl.cpp
+--- pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer_egl.cpp	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/software_isp/debayer_egl.cpp	2027-01-01 23:22:54.235446142 +0900
+@@ -286,7 +286,8 @@
+ 
+ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+-			  [[maybe_unused]] bool ccmEnabled)
++			  [[maybe_unused]] bool ccmEnabled,
++			  Orientation transposeOrientation)
+ {
+ 	if (getInputConfig(inputCfg.pixelFormat, inputConfig_) != 0)
+ 		return -EINVAL;
+@@ -316,6 +317,7 @@
+ 	}
+ 
+ 	const StreamConfiguration &outputCfg = outputCfgs[0];
++	transposeOrientation_ = transposeOrientation; LOG(Debayer, Info) << "TB371FC EGL transpose=" << transposeOrientation;
+ 	SizeRange outSizeRange = sizes(inputCfg.pixelFormat, inputCfg.size);
+ 	std::tie(outputConfig_.stride, outputConfig_.frameSize) =
+ 		strideAndFrameSize(outputCfg.pixelFormat, outputCfg.size);
+@@ -332,12 +334,18 @@
+ 	outputSize_ = outputCfg.size;
+ 	nativeOutputSize_ = outSizeRange.max;
+ 
+-	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
+-		    ~(inputConfig_.patternSize.width - 1);
+-	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
+-		    ~(inputConfig_.patternSize.height - 1);
+-	window_.width = outputCfg.size.width;
+-	window_.height = outputCfg.size.height;
++	{
++		bool transpose = transposeOrientation == Orientation::Rotate90 ||
++				 transposeOrientation == Orientation::Rotate270;
++		Size winSize = transpose ? Size(outputCfg.size.height, outputCfg.size.width)
++					 : outputCfg.size;
++		window_.x = ((inputCfg.size.width - std::min(winSize.width, inputCfg.size.width)) / 2) &
++			    ~(inputConfig_.patternSize.width - 1);
++		window_.y = ((inputCfg.size.height - std::min(winSize.height, inputCfg.size.height)) / 2) &
++			    ~(inputConfig_.patternSize.height - 1);
++		window_.width = std::min(winSize.width, inputCfg.size.width);
++		window_.height = std::min(winSize.height, inputCfg.size.height);
++	}
+ 
+ 	/*
+ 	 * Don't pass x,y from window_ since process() already adjusts for it.
+@@ -409,15 +417,46 @@
+ 	 * the input size. Keep the aspect ratio and prefer cropping over black
+ 	 * bars.
+ 	 */
+-	GLfloat scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
+-				 (GLfloat)outputSize_.height / nativeOutputSize_.height);
+-	GLfloat trans = -(1.0f - scale);
+-	GLfloat projMatrix[] = {
+-		scale, 0, 0, 0,
+-		0, scale, 0, 0,
+-		0, 0, 1, 0,
+-		trans, trans, 0, 1
+-	};
++	GLfloat projMatrix[16];
++	if (transposeOrientation_ == Orientation::Rotate90 ||
++	    transposeOrientation_ == Orientation::Rotate270) {
++		/*
++		 * TB371FC transpose: rotate the rendered quad 90 degrees in
++		 * the FBO. Viewport is input size, FBO is output size, so
++		 * visible NDC centre is (-1+outW/inW, -1+outH/inH).
++		 * s = px scale covering output from swapped native size;
++		 * a/b convert to NDC extents (centre crop on long axis).
++		 * Opposite signs = rotation, not reflection. Direction:
++		 * Rotate90 mounting needs CCW image rotation, Rotate270 CW
++		 * (matching DebayerCpu); GL y-up flips sign vs image coords.
++		 */
++		GLfloat s = std::max((GLfloat)outputSize_.width / nativeOutputSize_.height,
++				     (GLfloat)outputSize_.height / nativeOutputSize_.width);
++		GLfloat a = s * nativeOutputSize_.height / width_;
++		GLfloat b = s * nativeOutputSize_.width / height_;
++		GLfloat cx = -1.0f + (GLfloat)outputSize_.width / width_;
++		GLfloat cy = -1.0f + (GLfloat)outputSize_.height / height_;
++		GLfloat dir = transposeOrientation_ == Orientation::Rotate90 ? 1.0f : -1.0f;
++		/* x' = dir*a*y + cx ; y' = -dir*b*x + cy (column-major) */
++		GLfloat m[16] = {
++			0, -dir * b, 0, 0,
++			dir * a, 0, 0, 0,
++			0, 0, 1, 0,
++			cx, cy, 0, 1
++		};
++		std::copy(std::begin(m), std::end(m), std::begin(projMatrix));
++	} else {
++		GLfloat scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
++					 (GLfloat)outputSize_.height / nativeOutputSize_.height);
++		GLfloat trans = -(1.0f - scale);
++		GLfloat m[16] = {
++			scale, 0, 0, 0,
++			0, scale, 0, 0,
++			0, 0, 1, 0,
++			trans, trans, 0, 1
++		};
++		std::copy(std::begin(m), std::end(m), std::begin(projMatrix));
++	}
+ 	/* Static const coordinates */
+ 	static const GLfloat vcoordinates[4][2] = {
+ 		{ -1.0f, -1.0f },
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer_egl.h libcamera-v0.7.2/src/libcamera/software_isp/debayer_egl.h
+--- pristine/libcamera-v0.7.2/src/libcamera/software_isp/debayer_egl.h	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/software_isp/debayer_egl.h	2027-01-01 22:46:59.975298584 +0900
+@@ -45,7 +45,8 @@
+ 
+ 	int configure(const StreamConfiguration &inputCfg,
+ 		      const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+-		      bool ccmEnabled) override;
++		      bool ccmEnabled,
++		      Orientation transposeOrientation = Orientation::Rotate0) override;
+ 
+ 	Size patternSize(PixelFormat inputFormat) override;
+ 
+diff -ru pristine/libcamera-v0.7.2/src/libcamera/software_isp/software_isp.cpp libcamera-v0.7.2/src/libcamera/software_isp/software_isp.cpp
+--- pristine/libcamera-v0.7.2/src/libcamera/software_isp/software_isp.cpp	2026-07-10 19:12:38.000000000 +0900
++++ libcamera-v0.7.2/src/libcamera/software_isp/software_isp.cpp	2027-01-01 22:46:59.977425796 +0900
+@@ -284,7 +284,8 @@
+  */
+ int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
+ 			   const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+-			   const ipa::soft::IPAConfigInfo &configInfo)
++			   const ipa::soft::IPAConfigInfo &configInfo,
++			   Orientation transposeOrientation)
+ {
+ 	ASSERT(ipa_ && debayer_);
+ 
+@@ -292,7 +293,7 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	ret = debayer_->configure(inputCfg, outputCfgs, ccmEnabled_);
++	ret = debayer_->configure(inputCfg, outputCfgs, ccmEnabled_, transposeOrientation);
+ 	if (ret < 0)
+ 		return ret;
+ 
